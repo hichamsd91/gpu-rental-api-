@@ -57,6 +57,59 @@ const createPaymentIntent = async ({ amountMinor, currency = 'USD', userId, orde
   return client.paymentIntents.create(params, options);
 };
 
+/**
+ * Hosted wallet top-up. The amount is always computed by our server from a
+ * bounded request; the card page is Stripe's, so card data never touches us.
+ */
+const createCheckoutSession = async ({
+  amountMinor,
+  userId,
+  email = null,
+  requestId,
+  successUrl,
+  cancelUrl,
+  idempotencyKey = null
+}) => {
+  const client = requireClient();
+  if (!Number.isInteger(Number(amountMinor))) {
+    const err = new Error('Checkout amount must be a whole minor-unit value');
+    err.code = 'invalid_checkout_amount';
+    throw err;
+  }
+  const minor = toStripeAmount(amountMinor);
+  if (!Number.isInteger(minor) || minor < 500 || minor > 50000) {
+    const err = new Error('Checkout amount must be between $5 and $500');
+    err.code = 'invalid_checkout_amount';
+    throw err;
+  }
+  if (!requestId || !/^[A-Za-z0-9_-]{16,80}$/.test(String(requestId))) {
+    const err = new Error('A valid deposit request id is required');
+    err.code = 'invalid_deposit_request';
+    throw err;
+  }
+  const metadata = { userId: String(userId), kind: 'wallet_topup', depositRequestId: String(requestId) };
+  const params = {
+    mode: 'payment',
+    line_items: [{
+      quantity: 1,
+      price_data: {
+        currency: 'usd',
+        unit_amount: minor,
+        product_data: { name: 'Veloxora wallet top-up' }
+      }
+    }],
+    metadata,
+    payment_intent_data: { metadata },
+    client_reference_id: String(userId),
+    success_url: successUrl,
+    cancel_url: cancelUrl,
+    expires_at: Math.floor(Date.now() / 1000) + 30 * 60
+  };
+  if (email) params.customer_email = String(email);
+  const options = idempotencyKey ? { idempotencyKey } : undefined;
+  return client.checkout.sessions.create(params, options);
+};
+
 const retrievePaymentIntent = async (id) => {
   const client = requireClient();
   return client.paymentIntents.retrieve(id);
@@ -124,7 +177,7 @@ const verifyWebhook = (rawBody, signature) => {
     err.code = 'stripe_unavailable';
     throw err;
   }
-  return client.webhooks.constructEvent(rawBody, signature, secret);
+  return client.webhooks.constructEvent(rawBody, signature, secret, 300);
 };
 
 module.exports = {
@@ -132,6 +185,7 @@ module.exports = {
   getClient,
   requireClient,
   createPaymentIntent,
+  createCheckoutSession,
   retrievePaymentIntent,
   cancelPaymentIntent,
   createRefund,

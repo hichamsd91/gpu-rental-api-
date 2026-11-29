@@ -27,7 +27,7 @@ class MoneyError extends Error {
   }
 }
 class MoneyUnavailable extends MoneyError {
-  constructor() { super('Money features are not available on this deployment yet (migration 014 not applied).', 'money_unavailable', 503); this.name = 'MoneyUnavailable'; }
+  constructor() { super('Money features are not available on this deployment yet (database migration not applied).', 'money_unavailable', 503); this.name = 'MoneyUnavailable'; }
 }
 
 const client = () => getSupabaseClient(true);
@@ -110,7 +110,7 @@ const getPaymentIntent = async (id) => {
 
 const updatePaymentIntentStatus = async (id, status) => {
   try {
-    const { data, error } = await client().from(TABLES.intents).update({ status, updated_at: new Date().toISOString() }).eq('id', id).select().single();
+    const { data, error } = await client().from(TABLES.intents).update({ status, updated_at: new Date().toISOString() }).eq('id', id).select().maybeSingle();
     if (error) { failOpen(error); return null; }
     return camel(data);
   } catch (e) { failOpen(e); }
@@ -123,6 +123,65 @@ const createPaymentIntentForOrder = async ({ userId, orderId, amountMinor, curre
     id: pi.id, userId, amountMinor, currency, status: pi.status,
     orderId, clientSecret: pi.client_secret, idempotencyKey, metadata: { orderId }
   });
+};
+
+// ─── Wallet top-up (single money model) ───────────────────────────────────────
+const createWalletCheckout = async ({ userId, email = null, amountMinor, requestId }) => {
+  if (!stripe.isStripeConfigured()) throw new MoneyError('Stripe is not configured', 'stripe_unavailable', 503);
+  const session = await stripe.createCheckoutSession({
+    userId,
+    email,
+    amountMinor,
+    requestId,
+    idempotencyKey: `veloxora-deposit:${requestId}`
+  });
+  return {
+    sessionId: session.id,
+    url: session.url,
+    requestId,
+    amountMinor: session.amount_total,
+    currency: String(session.currency || 'usd').toUpperCase(),
+    expiresAt: session.expires_at ? new Date(session.expires_at * 1000).toISOString() : null,
+    paymentStatus: session.payment_status
+  };
+};
+
+/**
+ * Credit spendable wallet balance from a verified Stripe event. The database
+ * function performs the ledger insert + balance update atomically and returns
+ * "duplicate" when the same deposit request is delivered again.
+ */
+const creditWalletDeposit = async ({
+  userId, amount, source, eventId = null, paymentIntentId = null,
+  checkoutSessionId = null, requestId = null
+}) => {
+  const dailyLimit = Number(process.env.DEPOSIT_DAILY_LIMIT_USD || 1000);
+  try {
+    const { data, error } = await client().rpc('credit_wallet_deposit', {
+      p_user_id: userId,
+      p_amount: amount,
+      p_source: source,
+      p_event_id: eventId,
+      p_payment_intent_id: paymentIntentId,
+      p_checkout_session_id: checkoutSessionId,
+      p_request_id: requestId,
+      p_daily_limit: Number.isFinite(dailyLimit) && dailyLimit > 0 ? dailyLimit : 1000
+    });
+    if (error) {
+      if (/daily_deposit_limit/i.test(String(error.message))) {
+        throw new MoneyError('The 24-hour wallet deposit limit has been reached', 'daily_deposit_limit', 429);
+      }
+      if (/credit_wallet_deposit|schema cache|PGRST202/i.test(String(error.message))) {
+        throw new MoneyUnavailable();
+      }
+      failOpen(error);
+      return null;
+    }
+    return data;
+  } catch (error) {
+    if (error instanceof MoneyError) throw error;
+    failOpen(error);
+  }
 };
 
 // ─── Escrow ───────────────────────────────────────────────────────────────────
@@ -286,6 +345,7 @@ module.exports = {
   MoneyError, MoneyUnavailable, isMissingSchema: isMissingSchema,
   getStripeAccount, upsertStripeAccount, ensureConnectAccount, refreshConnectAccount,
   recordPaymentIntent, getPaymentIntent, updatePaymentIntentStatus, createPaymentIntentForOrder,
+  createWalletCheckout, creditWalletDeposit,
   createEscrowHold, getEscrowHold, releaseEscrow, refundEscrow,
   schedulePayout, listPayouts, listPendingPayouts, duePayouts, markPayoutPaid, markPayoutFailed,
   createRefundRecord, updateRefundStatus, createInvoice, listInvoices,

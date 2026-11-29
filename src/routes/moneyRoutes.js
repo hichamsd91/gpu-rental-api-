@@ -7,15 +7,36 @@
  */
 const express = require('express');
 const router = express.Router();
+const crypto = require('crypto');
+const rateLimit = require('express-rate-limit');
 const money = require('../services/moneyService');
 const stripe = require('../services/stripeService');
 const orders = require('../services/orderService');
 const { RentalService } = require('../services/supabaseService');
 const { auth, providerAuth, renterAuth } = require('../middleware/auth');
 const { isUuid } = require('../middleware/validation');
-const { isPaymentsEnabled } = require('../config/env');
+const { isPaymentsEnabled, isProduction } = require('../config/env');
 
 const stripeOff = (res) => res.status(503).json({ success: false, code: 'stripe_unavailable', message: 'Stripe is not configured on this deployment.' });
+
+const depositLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 6,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => req.user?.id || req.ip,
+  skip: () => process.env.NODE_ENV === 'test',
+  message: { success: false, code: 'deposit_rate_limited', message: 'Too many deposit attempts. Try again later.' }
+});
+
+const parseDepositAmount = (raw) => {
+  const amount = Number(raw);
+  const amountMinor = Math.round(amount * 100);
+  if (!Number.isFinite(amount) || amount < 5 || amount > 500 || Math.abs(amount * 100 - amountMinor) > 1e-6) {
+    return null;
+  }
+  return { amount: amountMinor / 100, amountMinor };
+};
 
 // Escrow and payouts are driven by the rental lifecycle (fund at start, settle
 // at end, one weekly batch). A client-triggered version of those steps would
@@ -82,6 +103,38 @@ router.post('/stripe-account/refresh', auth, providerAuth, async (req, res) => {
   } catch (error) { handleError(error, res); }
 });
 
+// ─── Wallet top-up (renter) ───────────────────────────────────────────────────
+// Checkout creates a hosted Stripe page; only a signed webhook can credit the
+// wallet. The client never supplies a trusted amount, user id or balance.
+router.post('/deposits', auth, renterAuth, depositLimiter, async (req, res) => {
+  try {
+    if (!isPaymentsEnabled()) return res.status(503).json({ success: false, code: 'PAYMENTS_DISABLED', message: 'Payments are currently disabled on the platform.' });
+    if (!stripe.isStripeConfigured()) return stripeOff(res);
+
+    const parsed = parseDepositAmount(req.body?.amount);
+    if (!parsed) {
+      return res.status(400).json({ success: false, code: 'invalid_amount', message: 'Deposit must be between $5 and $500 with at most two decimals.' });
+    }
+    const requestId = req.body?.requestId === undefined || req.body?.requestId === null
+      ? crypto.randomUUID()
+      : String(req.body.requestId);
+    if (!/^[A-Za-z0-9_-]{16,80}$/.test(requestId)) {
+      return res.status(400).json({ success: false, code: 'invalid_deposit_request', message: 'A valid deposit request id is required.' });
+    }
+
+    const appUrl = String(process.env.APP_URL || (isProduction ? 'https://veloxora-app.web.app' : 'http://localhost:8080')).replace(/\/+$/, '');
+    const checkout = await money.createWalletCheckout({
+      userId: req.user.id,
+      email: req.user.email,
+      amountMinor: parsed.amountMinor,
+      requestId,
+      successUrl: `${appUrl}/#/wallet/deposit?checkout=success&session_id={CHECKOUT_SESSION_ID}&deposit_id=${encodeURIComponent(requestId)}`,
+      cancelUrl: `${appUrl}/#/wallet/deposit?checkout=cancelled&deposit_id=${encodeURIComponent(requestId)}`
+    });
+    res.status(201).json({ success: true, checkout });
+  } catch (error) { handleError(error, res); }
+});
+
 // ─── Payment intent for an order (renter) ─────────────────────────────────────
 // The amount is ALWAYS the server-computed order total; a client-supplied
 // amount is only accepted when it matches, otherwise 409. Otherwise a renter
@@ -125,6 +178,50 @@ router.get('/payment-intents/:id', auth, async (req, res) => {
 });
 
 // ─── Webhook (Stripe) ─────────────────────────────────────────────────────────
+const creditWalletTopup = async (event, object, { paid, amountMinor, paymentIntentId = null, checkoutSessionId = null }) => {
+  const metadata = object && object.metadata;
+  if (!metadata || metadata.kind !== 'wallet_topup') return false;
+  if (!paid) return true; // delayed methods emit a later success event
+
+  const userId = String(metadata.userId || '');
+  const requestId = String(metadata.depositRequestId || '');
+  const currency = String(object.currency || 'usd').toLowerCase();
+  if (!isUuid(userId) || !/^[A-Za-z0-9_-]{16,80}$/.test(requestId) ||
+      !Number.isInteger(amountMinor) || amountMinor < 500 || amountMinor > 50000 || currency !== 'usd') {
+    console.error('[stripe] refused malformed wallet top-up event', event.id);
+    return true;
+  }
+
+  const result = await money.creditWalletDeposit({
+    userId,
+    amount: amountMinor / 100,
+    source: requestId,
+    eventId: event.id,
+    paymentIntentId,
+    checkoutSessionId,
+    requestId
+  });
+
+  // The wallet ledger is authoritative. Keep the legacy external intent row as
+  // a best-effort mirror; a failure here must not undo or re-credit the wallet.
+  if (paymentIntentId) {
+    try {
+      await money.recordPaymentIntent({
+        id: paymentIntentId,
+        userId,
+        amountMinor,
+        currency: 'USD',
+        status: 'succeeded',
+        metadata: { kind: 'wallet_topup', depositRequestId: requestId }
+      });
+    } catch (error) {
+      console.error('[stripe] wallet credited but intent mirror failed:', error.message);
+    }
+  }
+  console.log('[stripe] wallet top-up:', result && result.status, requestId);
+  return true;
+};
+
 router.post('/webhooks/stripe', async (req, res) => {
   const sig = req.get('stripe-signature');
   let event;
@@ -135,8 +232,27 @@ router.post('/webhooks/stripe', async (req, res) => {
   }
   try {
     switch (event.type) {
+      case 'checkout.session.completed':
+      case 'checkout.session.async_payment_succeeded': {
+        const session = event.data.object;
+        const paymentIntentId = typeof session.payment_intent === 'string'
+          ? session.payment_intent
+          : session.payment_intent?.id || null;
+        await creditWalletTopup(event, session, {
+          paid: session.payment_status === 'paid',
+          amountMinor: session.amount_total,
+          paymentIntentId,
+          checkoutSessionId: session.id
+        });
+        break;
+      }
       case 'payment_intent.succeeded': {
         const pi = event.data.object;
+        if (await creditWalletTopup(event, pi, {
+          paid: pi.status === 'succeeded',
+          amountMinor: pi.amount,
+          paymentIntentId: pi.id
+        })) break;
         await money.updatePaymentIntentStatus(pi.id, 'succeeded');
         // Hold funds in escrow for the rental if present
         if (pi.metadata && pi.metadata.rentalId) {
